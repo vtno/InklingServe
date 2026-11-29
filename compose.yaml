@@ -1,0 +1,74 @@
+# Keep the project/service identity of the verified deployment.
+name: inklingtrial
+services:
+  inkling:
+    image: inkling-local:tune4
+    build:
+      context: https://github.com/peaster/inkling-2-mini-vllm-2x3090.git#fd4fed5108531b1a4dbbde722c4f929455506153
+    container_name: inkling-tp2
+    command:
+      - --model
+      - /models
+      - --served-model-name
+      - qwen3.8-27b-w4a16
+      - inkling-2-mini
+      - --tensor-parallel-size
+      - "2"
+      - --max-model-len
+      - "262144"
+      - --max-num-batched-tokens
+      - "2048"
+      - --prefix-cache-retention-interval
+      - "512"
+      - --max-num-seqs
+      - "4"
+      - --gpu-memory-utilization
+      - "0.92"
+      - --reasoning-parser
+      - inkling
+      - --tool-call-parser
+      - inkling
+      - --enable-auto-tool-choice
+      - --speculative-config
+      - '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic","num_speculative_tokens_per_batch_size":[[1,1,7],[2,16,3]]}'
+    ipc: host
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 2
+              capabilities: [gpu]
+    volumes:
+      - type: bind
+        source: ${MODEL_DIR:-./models}
+        target: /models
+        read_only: true
+        bind: {create_host_path: false}
+      - ${HOME}/.cache/vllm/inkling-2-mini-nvfp4-sm86/triton:/root/.triton/cache
+      - ${HOME}/.cache/vllm/inkling-2-mini-nvfp4-sm86/humming:/root/.humming
+      - ${HOME}/.cache/vllm/inkling-2-mini-nvfp4-sm86/flashinfer:/root/.cache/flashinfer
+    environment:
+      HF_HUB_OFFLINE: "1"
+      NCCL_CUMEM_ENABLE: "0"
+      OMP_NUM_THREADS: "1"
+      PYTORCH_CUDA_ALLOC_CONF: max_split_size_mb:512
+    ports:
+      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:8001:8000"
+    networks:
+      trial: {}
+      gateway:
+        aliases: [vllm]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=5).close()"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10m
+networks:
+  trial: {}
+  gateway:
+    external: true
+    name: ${GATEWAY_NETWORK:-qwenchana_default}
