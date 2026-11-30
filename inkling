@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# InklingServe -- install the Inkling 2 Mini provider into a local OpenCode config.
+# Mirrors Qwenchana's `./qcn install opencode` (extends, never overrides; backs up first).
+set -euo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+die()  { printf "\033[31mError: %s\033[0m\n" "$1" >&2; exit 1; }
+info() { printf "\033[36m==> %s\033[0m\n" "$1"; }
+ok()   { printf "\033[32m    %s\033[0m\n" "$1"; }
+
+usage() {
+  cat <<'EOF'
+InklingServe -- install the Inkling 2 Mini provider into OpenCode
+
+Usage:
+  ./inkling install opencode [config-path]   merge the Inkling provider into the
+                                              opencode config (default:
+                                              ~/.config/opencode/opencode.json)
+  ./inkling help                               this help
+
+The merge extends your existing config: the litellm provider keeps its current
+name and settings (including whatever credentials you already configured), only
+the inkling-2-mini model block is added, and the default model is switched to
+litellm/inkling-2-mini#xhigh. The existing config is backed up to
+<config>.bak first.
+EOF
+}
+
+install_opencode() {
+  local target="${1:-$HOME/.config/opencode/opencode.json}"
+  command -v python3 >/dev/null || die "python3 is required for the opencode config merge"
+
+  info "Installing the Inkling 2 Mini provider into $target"
+  QM_TARGET="$target" python3 <<'PY'
+import json, os, shutil
+
+target = os.path.expanduser(os.environ["QM_TARGET"])
+
+cfg = {}
+fresh = True
+if os.path.exists(target):
+    try:
+        with open(target) as f:
+            cfg = json.load(f)
+    except json.JSONDecodeError as e:
+        raise SystemExit(f"Error: {target} is not valid JSON: {e}")
+    shutil.copyfile(target, target + ".bak")
+    fresh = False
+
+new_schema = isinstance(cfg.get("providers"), dict)
+
+model_fresh_new = {
+    "modelID": "inkling-2-mini",
+    "name": "Inkling 2 Mini",
+    "limit": {"context": 262144, "output": 65536},
+    "capabilities": {"tools": True, "reasoning": {"supported": True}},
+    "variants": [
+        {"id": "low",    "body": {"chat_template_kwargs": {"reasoning_effort": "low"}}},
+        {"id": "medium", "body": {"chat_template_kwargs": {"reasoning_effort": "medium"}}},
+        {"id": "high",   "body": {"chat_template_kwargs": {"reasoning_effort": "high"}}},
+        {"id": "xhigh",  "body": {"chat_template_kwargs": {"reasoning_effort": "xhigh"}}},
+    ],
+}
+model_old = {
+    "name": "Inkling 2 Mini",
+    "reasoning": True,
+    "interleaved": "reasoning_content",
+    "limit": {"context": 262144, "output": 65536},
+    "variants": {
+        "low":    {"chat_template_kwargs": {"reasoning_effort": "low"}},
+        "medium": {"chat_template_kwargs": {"reasoning_effort": "medium"}},
+        "high":   {"chat_template_kwargs": {"reasoning_effort": "high"}},
+        "xhigh":  {"chat_template_kwargs": {"reasoning_effort": "xhigh"}},
+    },
+}
+
+if new_schema:
+    provider = cfg["providers"].get("litellm")
+    if provider is None:
+        provider = {
+            "name": "LiteLLM",
+            "compatibility": {"reasoningField": "reasoning_content"},
+            "env": ["LITELLM_API_KEY"],
+            "package": "@opencode/ai/providers/openai-compatible",
+            "settings": {
+                "baseURL": "{env:LITELLM_BASE_URL}/v1",
+                "apiKey": "{env:LITELLM_API_KEY}",
+            },
+            "models": {},
+        }
+        cfg["providers"]["litellm"] = provider
+
+    provider.setdefault("models", {})["inkling-2-mini"] = model_fresh_new
+
+elif "provider" in cfg:
+    # Legacy (singular) schema: preserve the existing provider block untouched,
+    # only add the model entry.
+    provider = cfg["provider"].get("litellm")
+    if provider is None:
+        provider = {
+            "name": "LiteLLM",
+            "npm": "@ai-sdk/openai-compatible",
+            "options": {
+                "baseURL": "{env:LITELLM_BASE_URL}/v1",
+                "apiKey": "{env:LITELLM_API_KEY}",
+            },
+            "models": {},
+        }
+        cfg["provider"]["litellm"] = provider
+
+    provider.setdefault("models", {})["inkling-2-mini"] = model_old
+
+else:
+    # No config yet -- write the new-style provider with env interpolation.
+    cfg = {
+        "$schema": "https://opencode.ai/config.json",
+        "providers": {
+            "litellm": {
+                "name": "LiteLLM",
+                "compatibility": {"reasoningField": "reasoning_content"},
+                "env": ["LITELLM_API_KEY"],
+                "package": "@opencode/ai/providers/openai-compatible",
+                "settings": {
+                    "baseURL": "{env:LITELLM_BASE_URL}/v1",
+                    "apiKey": "{env:LITELLM_API_KEY}",
+                },
+                "models": {"inkling-2-mini": model_fresh_new},
+            }
+        },
+    }
+
+prev_model = cfg.get("model")
+new_model = "litellm/inkling-2-mini#xhigh"
+cfg["model"] = new_model
+
+explore = cfg.get("agent", {}).get("explore")
+if isinstance(explore, dict):
+    explore["model"] = new_model
+
+with open(target, "w") as f:
+    json.dump(cfg, f, indent=2)
+    f.write("\n")
+
+print(f"    model: {prev_model or '(none)'} -> {new_model}")
+print(f"    backup: {target}.bak (previous config)" if not fresh else "    backup: (no previous config; fresh install)")
+PY
+
+  ok "opencode configured. Quit and restart opencode to pick it up."
+  if [ -f "$target.bak" ]; then
+    ok "previous config backed up to $target.bak"
+  fi
+}
+
+usage_text=$(usage)
+
+case "${1:-}" in
+  install)
+    case "${2:-}" in
+      opencode) install_opencode "${3:-}" ;;
+      *) usage_text=$(usage); echo "$usage_text" >&2; die "unknown install target: ${2:-} (expected: opencode)" ;;
+    esac
+    ;;
+  help|-h|--help) usage ;;
+  *) usage >&2; die "unknown command: ${1:-} (see ./inkling help)" ;;
+esac
